@@ -502,11 +502,36 @@ async function handleAction(req, action, payload = {}) {
         const albumRef = db.collection('albums').doc(photo.albumId);
         const albumSnap = await albumRef.get();
         if (albumSnap.exists) {
-          const currentCount = Number(albumSnap.data().photoCount || 0);
-          batch.update(albumRef, {
-            photoCount: Math.max(0, currentCount - 1),
+          const albumData = albumSnap.data();
+          const currentCount = Number(albumData.photoCount || 0);
+          const nextCount = Math.max(0, currentCount - 1);
+          const albumUpdates = {
+            photoCount: nextCount,
             updatedAt: FieldValue.serverTimestamp(),
-          });
+          };
+
+          const usedAsCover =
+            albumData.coverImage &&
+            (albumData.coverImage === photo.thumbnailUrl ||
+              albumData.coverImage === photo.publishedUrl ||
+              (photo.publishedStoragePath &&
+                albumData.coverImage.includes(photo.publishedStoragePath)));
+
+          if (usedAsCover || nextCount === 0) {
+            // Fall back to another approved photo in the album, or clear cover if empty
+            const remainingSnap = await db
+              .collection('photos')
+              .where('submissionStatus', '==', 'approved')
+              .where('albumId', '==', photo.albumId)
+              .limit(5)
+              .get();
+            const replacement = remainingSnap.docs.find((d) => d.id !== photoId);
+            albumUpdates.coverImage = replacement
+              ? replacement.data().thumbnailUrl || replacement.data().publishedUrl || null
+              : null;
+          }
+
+          batch.update(albumRef, albumUpdates);
         }
         batch.set(
           db.collection('siteSettings').doc('public'),
