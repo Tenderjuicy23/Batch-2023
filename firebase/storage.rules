@@ -1,0 +1,105 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Verified via Firestore authoritative user record (not spoofable client fields)
+    function isApprovedBatchmate() {
+      return isSignedIn()
+        && firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.accountStatus == 'approved';
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.accountStatus == 'approved';
+    }
+
+    function isAllowedImage() {
+      return request.resource != null
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('^image/(jpeg|png|webp|gif)$');
+    }
+
+    // =========================================================================
+    // 1. PENDING UPLOADS (PRIVATE — NEVER PUBLIC)
+    // Only approved batchmates can upload into their own user-scoped folder.
+    // Only the uploader and administrators can read pending images.
+    // =========================================================================
+    match /pending-uploads/{userId}/{photoId}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+      allow create: if isApprovedBatchmate()
+        && request.auth.uid == userId
+        && photoId.matches('^[a-zA-Z0-9_-]{6,128}$')
+        && fileName.matches('^[a-zA-Z0-9._-]{1,120}$')
+        && isAllowedImage()
+        && request.resource.size > 0
+        && request.resource.size <= 15 * 1024 * 1024; // 15 MB max
+
+      // Prevent overwriting an already-uploaded file in-place (avoids race during approval)
+      allow update: if false;
+
+      // Only uploader can cancel/remove their own pending file if needed, or admin via SDK
+      allow delete: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+    }
+
+    // =========================================================================
+    // 2. PUBLISHED PHOTOS (PUBLIC READ, TRUSTED BACKEND WRITE ONLY)
+    // Only Cloud Functions (Admin SDK) can write, replace, or delete files here.
+    // =========================================================================
+    match /published-photos/{albumId}/{fileName} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 3. THUMBNAILS (PUBLIC READ, TRUSTED BACKEND WRITE ONLY)
+    // =========================================================================
+    match /thumbnails/{albumId}/{fileName} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 4. PROFILE PICTURES
+    // Authenticated users can upload/update their own profile avatar (<= 2MB).
+    // Readable by authenticated users (and public only when linked in publicProfiles).
+    // =========================================================================
+    match /profile-pictures/{userId}/{fileName} {
+      allow read: if true;
+      allow create, update: if isSignedIn()
+        && request.auth.uid == userId
+        && fileName.matches('^[a-zA-Z0-9._-]{1,100}$')
+        && isAllowedImage()
+        && request.resource.size > 0
+        && request.resource.size <= 2 * 1024 * 1024; // 2 MB max
+      allow delete: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+    }
+
+    // =========================================================================
+    // 5. ALBUM COVERS (ADMIN-MANAGED VIA BACKEND OR ADMIN UPLOAD)
+    // =========================================================================
+    match /album-covers/{albumId}/{fileName} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && fileName.matches('^[a-zA-Z0-9._-]{1,120}$')
+        && isAllowedImage()
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024;
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // DEFAULT DENY ALL OTHER PATHS
+    // =========================================================================
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

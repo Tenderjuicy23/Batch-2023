@@ -1,0 +1,509 @@
+rules_version = '2';
+
+// =============================================================================
+// Assumed Data Model — "Batch 2023 - Our Memories, Our Story"
+// Saint Joseph School of Kiangan Inc. (Public Alumni Digital Yearbook & Archive)
+// =============================================================================
+//
+// Collection: users/{uid} (PRIVATE — contains PII; owner or admin read only)
+// Document ID: Firebase Auth UID
+// Fields:
+//   - uid: string (required, immutable, == auth.uid)
+//   - fullName: string (required, 2..100 chars)
+//   - email: string (required, immutable, 3..160 chars, valid email, matches auth token email if present)
+//   - profilePicture: string | null (required key, <= 500 chars if string)
+//   - bio: string | null (required key, <= 500 chars if string)
+//   - role: string (required, immutable by client, 'contributor' on create; 'admin' via Admin SDK only)
+//   - accountStatus: string (required, immutable by client, 'pending' on create; 'approved'/'rejected'/'suspended' via Admin SDK only)
+//   - showInDirectory: bool (required)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - approvedAt: timestamp | null (required key, immutable by client, null on create)
+//   - updatedAt: timestamp (set on owner profile update, == request.time)
+//
+// Subcollection: users/{uid}/favorites/{photoId} (owner + approved user only)
+// Document ID: photoId
+// Fields:
+//   - photoId: string (required, 1..128 chars, == doc ID, references existing approved photo)
+//   - savedAt: timestamp (required, == request.time)
+//
+// Subcollection: users/{uid}/pushTokens/{tokenId} (PRIVATE — owner only; protects FCM registration tokens)
+// Document ID: tokenId (10..128 chars)
+// Fields:
+//   - tokenId: string (required, 10..128 chars, == doc ID)
+//   - token: string (required, 20..500 chars, FCM registration token)
+//   - enabled: bool (required)
+//   - preferences: map (required, exact keys: photoStatusUpdates, newAlbumsAndMemories, batchAnnouncements, adminModerationAlerts — each bool)
+//   - platform: string (required, 1..60 chars)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: publicProfiles/{uid} (public non-PII projection; Cloud Functions write only)
+// Document ID: Firebase Auth UID
+// Fields:
+//   - Non-PII public batchmate directory fields maintained exclusively by Admin SDK.
+//
+// Collection: albums/{albumId} (public read; Cloud Functions write only)
+// Document ID: albumId
+// Fields:
+//   - Album metadata and server-maintained counts managed exclusively by Admin SDK.
+//
+// Collection: photos/{photoId} (public read ONLY when approved; owner/admin read otherwise; client create pending only)
+// Document ID: photoId (^[a-zA-Z0-9_-]{1,128}$)
+// Fields:
+//   - photoId: string (required, 1..128 chars, == doc ID)
+//   - title: string (required, 1..140 chars)
+//   - caption: string (required, 0..1000 chars)
+//   - albumId: string (required, 1..100 chars, must reference existing album)
+//   - albumTitle: string (required, 1..120 chars)
+//   - submittedBy: string (required, == auth.uid)
+//   - submittedByName: string (required, 2..100 chars)
+//   - submissionStatus: string (required, 'pending' on create; transitions via Admin SDK only)
+//   - pendingStoragePath: string (required, <= 300 chars, scoped to pending-uploads/{uid}/{photoId}/{file}, no '..')
+//   - publishedStoragePath: null on create (populated by Admin SDK on approval)
+//   - thumbnailPath: null on create (populated by Admin SDK on approval)
+//   - publishedUrl: null on create (populated by Admin SDK on approval)
+//   - thumbnailUrl: null on create (populated by Admin SDK on approval)
+//   - fileHash: string | null (required key, exact 64 chars if string)
+//   - width: int | null (required key, 1..20000 if int)
+//   - height: int | null (required key, 1..20000 if int)
+//   - eventDate: string | null (required key, <= 32 chars if string)
+//   - eventYear: int | null (required key, 2005..2035 if int)
+//   - eventMonthDay: string | null (required key, ^[0-1][0-9]-[0-3][0-9]$ if string)
+//   - createdAt: timestamp (required, == request.time)
+//   - approvedAt: null on create
+//   - approvedBy: null on create
+//   - rejectionReason: null on create
+//   - allowDownload: bool (required)
+//   - isFeatured: bool (required, false on create)
+//
+// Subcollection: photos/{photoId}/moderationNotes/{noteId} (admin read only; Cloud Functions write only)
+//
+// Collection: correctionRequests/{requestId} (owner/admin read; approved photo owner create only)
+// Document ID: requestId
+// Fields:
+//   - requestId: string (required, 1..128 chars, == doc ID)
+//   - photoId: string (required, 1..128 chars, references existing approved photo owned by caller)
+//   - requestedBy: string (required, == auth.uid)
+//   - requestedByName: string (required, 2..100 chars)
+//   - suggestedTitle: string | null (required key, <= 140 chars if string)
+//   - suggestedCaption: string | null (required key, <= 1000 chars if string)
+//   - suggestedAlbumId: string | null (required key, <= 100 chars if string)
+//   - note: string (required, 5..1000 chars)
+//   - status: string (required, 'open' on create)
+//   - createdAt: timestamp (required, == request.time)
+//   - resolvedAt: null on create
+//   - resolvedBy: null on create
+//   - adminResponse: null on create
+//
+// Collection: activityLogs/{logId} (admin read only; Cloud Functions write only)
+//
+// Collection: siteSettings/{docId} ('public' readable by anyone; other docs admin only; Cloud Functions write only)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions — Authentication & Authoritative RBAC
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function userDocExists(uid) {
+      return exists(userDocPath(uid));
+    }
+
+    function getUserDoc(uid) {
+      return get(userDocPath(uid)).data;
+    }
+
+    // Authoritative approved batchmate check derived strictly from stored user record
+    function isApprovedUser() {
+      return isSignedIn()
+        && userDocExists(request.auth.uid)
+        && getUserDoc(request.auth.uid).get('accountStatus', '') == 'approved';
+    }
+
+    // Authoritative admin check: must hold BOTH approved accountStatus and admin role
+    function isAdmin() {
+      return isSignedIn()
+        && userDocExists(request.auth.uid)
+        && getUserDoc(request.auth.uid).get('role', '') == 'admin'
+        && getUserDoc(request.auth.uid).get('accountStatus', '') == 'approved';
+    }
+
+    function isPublicDirectoryEnabled() {
+      let settingsPath = /databases/$(database)/documents/siteSettings/public;
+      return exists(settingsPath)
+        && 'gallerySettings' in get(settingsPath).data
+        && get(settingsPath).data.gallerySettings is map
+        && get(settingsPath).data.gallerySettings.get('enablePublicDirectory', false) == true;
+    }
+
+    // =========================================================================
+    // Helper Functions — Schema, Type, Range & Immutability Validation
+    // =========================================================================
+
+    function hasExactFields(data, fields) {
+      return data.keys().hasOnly(fields) && data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return 'uid' in request.resource.data
+        && 'uid' in resource.data
+        && request.resource.data.uid == resource.data.uid;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return isValidString(email, 3, 160)
+        && email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function matchesAuthEmailIfPresent(email) {
+      return !('email' in request.auth.token)
+        || !(request.auth.token.email is string)
+        || email.lower() == request.auth.token.email.lower();
+    }
+
+    // =========================================================================
+    // Domain Validators (Used across Create and Update to prevent Update Bypass)
+    // =========================================================================
+
+    // Shared validator for user-editable profile fields (called on BOTH create & update)
+    function isValidUserProfileFields(data) {
+      return 'fullName' in data
+        && 'profilePicture' in data
+        && 'bio' in data
+        && 'showInDirectory' in data
+        && isValidString(data.fullName, 2, 100)
+        && isNullableString(data.profilePicture, 500)
+        && isNullableString(data.bio, 500)
+        && data.showInDirectory is bool;
+    }
+
+    function isValidUserCreate(data, uid) {
+      let allowedFields = [
+        'uid',
+        'fullName',
+        'email',
+        'profilePicture',
+        'bio',
+        'role',
+        'accountStatus',
+        'showInDirectory',
+        'createdAt',
+        'approvedAt'
+      ];
+      return hasExactFields(data, allowedFields)
+        && uidUnchanged()
+        && data.uid is string
+        && data.uid == uid
+        && data.uid == request.auth.uid
+        && isValidEmail(data.email)
+        && matchesAuthEmailIfPresent(data.email)
+        && isValidUserProfileFields(data)
+        && data.role == 'contributor'
+        && data.accountStatus == 'pending'
+        && data.createdAt == request.time
+        && data.approvedAt == null;
+    }
+
+    function isValidUserUpdate(newData, oldData) {
+      let editableFields = [
+        'fullName',
+        'profilePicture',
+        'bio',
+        'showInDirectory',
+        'updatedAt'
+      ];
+      let immutableFields = [
+        'uid',
+        'email',
+        'role',
+        'accountStatus',
+        'createdAt',
+        'approvedAt'
+      ];
+      return newData.diff(oldData).affectedKeys().hasOnly(editableFields)
+        && areImmutableFieldsUnchanged(immutableFields)
+        && uidNotModified()
+        && isValidUserProfileFields(newData)
+        && 'updatedAt' in newData
+        && newData.updatedAt == request.time;
+    }
+
+    function photoDocPath(photoId) {
+      return /databases/$(database)/documents/photos/$(photoId);
+    }
+
+    function isValidFavorite(data, photoId) {
+      return hasExactFields(data, ['photoId', 'savedAt'])
+        && isValidString(data.photoId, 1, 128)
+        && data.photoId == photoId
+        && data.savedAt == request.time
+        && exists(photoDocPath(photoId))
+        && get(photoDocPath(photoId)).data.get('submissionStatus', '') == 'approved';
+    }
+
+    function isValidPushToken(data, tokenId) {
+      let allowedFields = [
+        'tokenId',
+        'token',
+        'enabled',
+        'preferences',
+        'platform',
+        'updatedAt'
+      ];
+      let allowedPrefKeys = [
+        'photoStatusUpdates',
+        'newAlbumsAndMemories',
+        'batchAnnouncements',
+        'adminModerationAlerts'
+      ];
+      return hasExactFields(data, allowedFields)
+        && isValidString(data.tokenId, 10, 128)
+        && data.tokenId == tokenId
+        && isValidString(data.token, 20, 500)
+        && data.enabled is bool
+        && data.preferences is map
+        && hasExactFields(data.preferences, allowedPrefKeys)
+        && data.preferences.photoStatusUpdates is bool
+        && data.preferences.newAlbumsAndMemories is bool
+        && data.preferences.batchAnnouncements is bool
+        && data.preferences.adminModerationAlerts is bool
+        && isValidString(data.platform, 1, 60)
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPhotoCreate(data, photoId) {
+      let allowedFields = [
+        'photoId',
+        'title',
+        'caption',
+        'albumId',
+        'albumTitle',
+        'submittedBy',
+        'submittedByName',
+        'submissionStatus',
+        'pendingStoragePath',
+        'publishedStoragePath',
+        'thumbnailPath',
+        'publishedUrl',
+        'thumbnailUrl',
+        'fileHash',
+        'width',
+        'height',
+        'eventDate',
+        'eventYear',
+        'eventMonthDay',
+        'createdAt',
+        'approvedAt',
+        'approvedBy',
+        'rejectionReason',
+        'allowDownload',
+        'isFeatured'
+      ];
+      return hasExactFields(data, allowedFields)
+        && isValidString(data.photoId, 1, 128)
+        && data.photoId == photoId
+        && photoId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && data.submittedBy is string
+        && data.submittedBy == request.auth.uid
+        && isValidString(data.submittedByName, 2, 100)
+        && data.submissionStatus == 'pending'
+        && isValidString(data.title, 1, 140)
+        && isValidString(data.caption, 0, 1000)
+        && isValidString(data.albumId, 1, 100)
+        && exists(/databases/$(database)/documents/albums/$(data.albumId))
+        && isValidString(data.albumTitle, 1, 120)
+        && data.pendingStoragePath is string
+        && data.pendingStoragePath.size() <= 300
+        && data.pendingStoragePath.matches(
+          '^pending-uploads/' + request.auth.uid + '/' + photoId + '/[a-zA-Z0-9._-]+$'
+        )
+        && !data.pendingStoragePath.matches('.*\\.\\..*')
+        && data.publishedStoragePath == null
+        && data.thumbnailPath == null
+        && data.publishedUrl == null
+        && data.thumbnailUrl == null
+        && data.approvedAt == null
+        && data.approvedBy == null
+        && data.rejectionReason == null
+        && data.isFeatured == false
+        && data.allowDownload is bool
+        && (data.fileHash == null || (data.fileHash is string && data.fileHash.size() == 64))
+        && (data.width == null || (data.width is int && data.width >= 1 && data.width <= 20000))
+        && (data.height == null || (data.height is int && data.height >= 1 && data.height <= 20000))
+        && isNullableString(data.eventDate, 32)
+        && (data.eventYear == null || (data.eventYear is int && data.eventYear >= 2005 && data.eventYear <= 2035))
+        && (data.eventMonthDay == null || (data.eventMonthDay is string && data.eventMonthDay.matches('^[0-1][0-9]-[0-3][0-9]$')))
+        && data.createdAt == request.time;
+    }
+
+    function isValidCorrectionRequestCreate(data, requestId) {
+      let allowedFields = [
+        'requestId',
+        'photoId',
+        'requestedBy',
+        'requestedByName',
+        'suggestedTitle',
+        'suggestedCaption',
+        'suggestedAlbumId',
+        'note',
+        'status',
+        'createdAt',
+        'resolvedAt',
+        'resolvedBy',
+        'adminResponse'
+      ];
+      return hasExactFields(data, allowedFields)
+        && isValidString(data.requestId, 1, 128)
+        && data.requestId == requestId
+        && isValidString(data.photoId, 1, 128)
+        && exists(photoDocPath(data.photoId))
+        && get(photoDocPath(data.photoId)).data.get('submittedBy', '') == request.auth.uid
+        && get(photoDocPath(data.photoId)).data.get('submissionStatus', '') == 'approved'
+        && data.requestedBy is string
+        && data.requestedBy == request.auth.uid
+        && isValidString(data.requestedByName, 2, 100)
+        && isNullableString(data.suggestedTitle, 140)
+        && isNullableString(data.suggestedCaption, 1000)
+        && isNullableString(data.suggestedAlbumId, 100)
+        && isValidString(data.note, 5, 1000)
+        && data.status == 'open'
+        && data.createdAt == request.time
+        && data.resolvedAt == null
+        && data.resolvedBy == null
+        && data.adminResponse == null;
+    }
+
+    // =========================================================================
+    // 1. USERS (PRIVATE PII — NEVER PUBLIC)
+    // =========================================================================
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isOwner(uid) && isValidUserCreate(request.resource.data, uid);
+      allow update: if isOwner(uid) && isValidUserUpdate(request.resource.data, resource.data);
+      allow delete: if false;
+
+      // Saved favorite memories for approved batchmates
+      match /favorites/{photoId} {
+        allow read, delete: if isOwner(uid) && isApprovedUser();
+        allow create, update: if isOwner(uid)
+          && isApprovedUser()
+          && isValidFavorite(request.resource.data, photoId);
+      }
+
+      // Optional Web Push Notification device tokens & preferences (strictly owner-only)
+      match /pushTokens/{tokenId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && isValidPushToken(request.resource.data, tokenId);
+      }
+    }
+
+    // =========================================================================
+    // 2. PUBLIC PROFILES (NON-PII DIRECTORY PROJECTION — CLOUD FUNCTIONS ONLY)
+    // =========================================================================
+    match /publicProfiles/{uid} {
+      allow read: if isAdmin() || isOwner(uid) || isPublicDirectoryEnabled();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 3. ALBUMS (PUBLIC READ — AUDITED CLOUD FUNCTIONS WRITE ONLY)
+    // =========================================================================
+    match /albums/{albumId} {
+      allow read: if true;
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 4. PHOTOS (APPROVED PUBLIC; PENDING/REJECTED PRIVATE TO SUBMITTER/ADMIN)
+    // =========================================================================
+    match /photos/{photoId} {
+      allow read: if resource.data.submissionStatus == 'approved'
+        || isAdmin()
+        || (isSignedIn() && resource.data.submittedBy == request.auth.uid);
+
+      allow create: if isApprovedUser()
+        && isValidPhotoCreate(request.resource.data, photoId);
+
+      // Approvals, rejections, resubmissions, edits, and deletions go through Cloud Functions
+      allow update, delete: if false;
+
+      match /moderationNotes/{noteId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+    }
+
+    // =========================================================================
+    // 5. CORRECTION REQUESTS (OWNER/ADMIN READ; APPROVED PHOTO OWNER CREATE)
+    // =========================================================================
+    match /correctionRequests/{requestId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.requestedBy == request.auth.uid);
+
+      allow create: if isApprovedUser()
+        && isValidCorrectionRequestCreate(request.resource.data, requestId);
+
+      // Admin resolution occurs exclusively through audited Cloud Functions
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 6. ACTIVITY LOGS (ADMIN AUDIT READ ONLY — CLOUD FUNCTIONS WRITE ONLY)
+    // =========================================================================
+    match /activityLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 7. SITE SETTINGS (PUBLIC DOC READABLE; OTHER DOCS ADMIN ONLY)
+    // =========================================================================
+    match /siteSettings/{docId} {
+      allow read: if docId == 'public' || isAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // DEFAULT DENY FALLBACK
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
